@@ -16,6 +16,8 @@ export type StorySession = {
   customCSS?: string;
   foldTags?: string;            // Comma-separated tag names to fold for this session.
   contextExcludedTags?: string; // Comma-separated tag names stripped before sending story history to the LLM.
+  /** 边生成边显示：开启后生成过程逐字渲染到页面（默认关闭，收齐后整段显示） */
+  streaming?: boolean;
   uiPrefs?: StoryUiPrefs;
   lastMessageId?: string;
   lastMessagePreview?: string;

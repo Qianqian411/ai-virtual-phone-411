@@ -10,7 +10,7 @@ import {
 } from "./settings-storage";
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
-import { previewMessagesForApi, sendLLMRequestPreferStream, ChatEngineError } from "./chat-engine";
+import { previewMessagesForApi, sendLLMRequestPreferStream, sendLLMStreamRequest, sendLLMRequest, ChatEngineError } from "./chat-engine";
 import { loadMemoryConfig } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
@@ -133,10 +133,72 @@ export function getStoryRenderSignature(characterId: string): { regexSignature: 
   };
 }
 
+/**
+ * 剧情专用的「边生成边显示」请求：和 chat-engine 的 sendLLMRequestPreferStream 同一思路
+ * （流式传输 + 失败退回），区别是把流出的增量快照实时交给 onSnapshot 供界面渲染。
+ * 预览快照是未经解析的原文，由调用方自行走 parseStoryResponse。
+ */
+async function sendStoryStreamWithPreview(
+  config: ApiConfig,
+  preset: PresetConfig | null,
+  messages: LLMMessage[],
+  regexes: RegexConfig[],
+  meta?: { characterName?: string; userName?: string },
+  options?: Parameters<typeof sendLLMRequest>[5],
+  onSnapshot?: (snapshot: string) => void,
+): Promise<string> {
+  let received = false;
+  let reasoning = "";
+  let content = "";
+  const emit = () => {
+    // 思维链包成 <think> 块拼在正文前，与最终落库格式一致：正文一来就先闭合 think，
+    // 这样折叠块在生成中就能正常展开查看，也不会把后续正文吞进折叠区
+    const snapshot = reasoning
+      ? `<think>\n${reasoning}${content ? "\n</think>\n\n" : ""}${content}`
+      : content;
+    if (snapshot) {
+      try { onSnapshot?.(snapshot); } catch { /* 预览回调异常不影响生成 */ }
+    }
+  };
+  try {
+    const result = await sendLLMStreamRequest(config, preset, messages, regexes, meta, {
+      skipOutputRegex: options?.skipOutputRegex,
+      includeReasoning: options?.includeReasoning,
+      appId: options?.appId,
+      appTags: options?.appTags,
+      followUpCount: options?.followUpCount,
+      debugSessionId: options?.debugSessionId,
+      signal: options?.signal,
+    }, {
+      onDelta: (text: string) => {
+        received = true;
+        content += text;
+        emit();
+      },
+      onReasoningDelta: (text: string) => {
+        received = true;
+        reasoning += text;
+        emit();
+      },
+    });
+    return result.content;
+  } catch (error) {
+    if (received || options?.signal?.aborted) throw error;
+    console.warn("[StoryEngine] 流式预览没有收到内容，退回收齐后显示：", error);
+    return sendLLMRequest(config, preset, messages, regexes, meta, options);
+  }
+}
+
 export async function generateStoryCompletion(
   characterId: string,
   history: StoryMessage[],
-  options?: { sessionFoldTags?: string; sessionContextExcludedTags?: string; signal?: AbortSignal },
+  options?: {
+    sessionFoldTags?: string;
+    sessionContextExcludedTags?: string;
+    signal?: AbortSignal;
+    /** 边生成边显示：传入回调即按流式增量实时渲染（走同一套解析/正则管线，最终落库内容不变） */
+    onDelta?: (snapshot: { rawText: string; renderedText: string }) => void;
+  },
 ): Promise<StoryGenerationResult> {
   const character = loadCharacters().find((item) => item.id === characterId);
   if (!character) {
@@ -151,17 +213,34 @@ export async function generateStoryCompletion(
   const userIdentity = resolveUserIdentity(characterId, "story");
   const macroEngine = new MacroEngine(character.name, userIdentity?.name ?? "用户");
 
-  // 剧情一次生成很长：优先流式，避免 iOS Safari 约 60 秒无数据就断开（见 sendLLMRequestPreferStream）
-  const rawOutput = await sendLLMRequestPreferStream(apiConfig, preset, llmMessages, regexes, {
-    characterName: character.name,
-  }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options?.signal });
-
-  const parsed = parseStoryResponse(rawOutput, regexes, {
+  const parseOutput = (rawText: string) => parseStoryResponse(rawText, regexes, {
     summaryTag,
     foldTags: effectiveFoldTags,
     macroEngine,
     activeTags: ["story"],
   });
+
+  let rawOutput: string;
+  if (options?.onDelta) {
+    // 边生成边显示：同样优先流式（避开 iOS 约 60 秒空闲断开），区别只是把增量交给调用方实时渲染。
+    // 什么都没收到就失败（接口不支持 SSE 等）时退回收齐后整段显示的路径；
+    // 已收到内容后再断开，或调用方主动中止，按原样抛出（避免同一次长生成计费两次）。
+    rawOutput = await sendStoryStreamWithPreview(apiConfig, preset, llmMessages, regexes, {
+      characterName: character.name,
+    }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options.signal },
+      (snapshot) => {
+        try {
+          options.onDelta?.({ rawText: snapshot, renderedText: parseOutput(snapshot).renderedText });
+        } catch { /* 预览解析失败不影响生成主流程，最终结果会再完整解析一次 */ }
+      });
+  } else {
+    // 剧情一次生成很长：优先流式，避免 iOS Safari 约 60 秒无数据就断开（见 sendLLMRequestPreferStream）
+    rawOutput = await sendLLMRequestPreferStream(apiConfig, preset, llmMessages, regexes, {
+      characterName: character.name,
+    }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options?.signal });
+  }
+
+  const parsed = parseOutput(rawOutput);
   return {
     rawText: parsed.rawText,
     renderedText: parsed.renderedText,

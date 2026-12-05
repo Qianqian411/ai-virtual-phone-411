@@ -194,6 +194,41 @@ function StoryGeneratingIndicator({
   );
 }
 
+/** 边生成边显示：把流出的增量快照走完整渲染管线实时显示，末尾带闪烁光标 */
+function StoryStreamingPreview({
+  characterName,
+  avatar,
+  renderedText,
+}: {
+  characterName: string;
+  avatar?: string;
+  renderedText: string;
+}) {
+  return (
+    <article className="story-row story-row-streaming" data-role="assistant" aria-label="正在生成剧情">
+      <div className="story-msg-head">
+        <div className="story-avatar-wrap">
+          <Avatar src={avatar || undefined} name={characterName} size="md" />
+        </div>
+        <div className="story-msg-meta">
+          <span className="story-msg-name">{characterName}</span>
+          <span className="story-msg-time story-generating-head">生成中</span>
+        </div>
+      </div>
+      <div className="story-bubble-wrap">
+        <div className="story-bubble story-bubble-streaming">
+          <StoryHtmlRenderer
+            content={renderedText}
+            messageId="story_streaming_preview"
+            serifIframeFallback
+          />
+          <span className="story-streaming-cursor" aria-hidden="true" />
+        </div>
+      </div>
+    </article>
+  );
+}
+
 const StoryComposer = memo(function StoryComposer({
   characterName,
   isGenerating,
@@ -284,6 +319,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [contextExcludedTagsDraft, setContextExcludedTagsDraft] = useState("");
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  // 边生成边显示的实时预览文本（已走解析/正则管线）：只保留当前会话这一份
+  const [streamingPreview, setStreamingPreview] = useState<{ sessionId: string; renderedText: string } | null>(null);
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
   // 逐帧 setState 会让整个剧情页以事件频率重渲染（iOS 上拉到顶/底按住不动时
   // 表现为持续的重排/闪烁）
@@ -478,6 +515,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
     return messages.slice(-visibleMessageCount);
   }, [messages, visibleMessageCount]);
   const hasMoreMessages = visibleMessages.length < messages.length;
+  // 只显示当前会话的流式预览，切到别的会话时不串台
+  const activeStreamingText = streamingPreview?.sessionId === activeSessionId ? streamingPreview.renderedText : "";
 
   const loadMoreMessages = useCallback(() => {
     if (!hasMoreMessages) return;
@@ -608,6 +647,27 @@ export function StoryApp({ onClose }: StoryAppProps) {
     setStorageVersion((value) => value + 1);
   }
 
+  /** 流式预览节流：模型每个 token 回调一次，逐次 setState + 全量正则解析会把页面拖卡，
+   *  按动画帧合并、每帧最多渲染一次；生成失效（停止/重试/卸载）后不再写入 */
+  function createStoryPreviewThrottle(sessionId: string, isCurrentGeneration: () => boolean) {
+    let pending: { rawText: string; renderedText: string } | null = null;
+    let frameId: number | null = null;
+    const flush = () => {
+      frameId = null;
+      const snapshot = pending;
+      pending = null;
+      if (!snapshot || !isCurrentGeneration()) return;
+      setStreamingPreview({ sessionId, renderedText: snapshot.renderedText });
+    };
+    return (snapshot: { rawText: string; renderedText: string }) => {
+      if (!isCurrentGeneration()) return;
+      pending = snapshot;
+      if (frameId == null) {
+        frameId = requestAnimationFrame(flush);
+      }
+    };
+  }
+
   async function handleSend(userTextInput: string) {
     const userText = userTextInput.trim();
     if (!activeSessionId || !userText || isGenerating) return;
@@ -633,6 +693,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
+        onDelta: currentSession?.streaming ? createStoryPreviewThrottle(sessionId, isCurrentGeneration) : undefined,
       });
       if (!isCurrentGeneration()) return;
       const assistantMessage = pushStoryMessage({
@@ -677,15 +738,19 @@ export function StoryApp({ onClose }: StoryAppProps) {
     } finally {
       if (finishStoryGenerationRun(sessionId, generationRunId)) {
         markGenerating(sessionId, false);
+        setStreamingPreview((prev) => (prev?.sessionId === sessionId ? null : prev));
       }
     }
   }
 
   function handleStopGeneration() {
     if (!activeSessionId) return;
-    const cancelled = cancelStoryGenerationRun(activeSessionId);
+    const stoppedSessionId = activeSessionId;
+    const cancelled = cancelStoryGenerationRun(stoppedSessionId);
     if (!cancelled && !isGenerating) return;
-    markGenerating(activeSessionId, false);
+    markGenerating(stoppedSessionId, false);
+    // 停止后不再显示流式预览：已收到的内容不会落库（与原有"停止即丢弃"行为一致）
+    setStreamingPreview((prev) => (prev?.sessionId === stoppedSessionId ? null : prev));
   }
 
   function handleTouchStart(clientX: number) {
@@ -840,6 +905,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
+        onDelta: currentSession?.streaming ? createStoryPreviewThrottle(sessionId, isCurrentGeneration) : undefined,
       });
       if (!isCurrentGeneration()) return;
       const assistantMessage = pushStoryMessage({
@@ -858,6 +924,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     } finally {
       if (finishStoryGenerationRun(sessionId, generationRunId)) {
         markGenerating(sessionId, false);
+        setStreamingPreview((prev) => (prev?.sessionId === sessionId ? null : prev));
       }
     }
   }
@@ -947,6 +1014,26 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
         <div className="story-drawer-section">
           <div className="story-drawer-eyebrow">显示选项</div>
+          <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
+            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+              <span style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
+                边生成边显示
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(currentSession.streaming)}
+                aria-label="边生成边显示"
+                className={`story-switch${currentSession.streaming ? " is-on" : ""}`}
+                onClick={() => applySessionUpdates({ streaming: !currentSession.streaming })}
+              >
+                <span className="story-switch-knob" />
+              </button>
+            </label>
+            <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 4, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
+              开启后剧情逐字实时显示；关闭则收齐后整段显示。按会话单独记忆。
+            </div>
+          </div>
           <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
             <label style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))", display: "block", marginBottom: 6 }}>
               折叠标签
@@ -1200,10 +1287,18 @@ export function StoryApp({ onClose }: StoryAppProps) {
               </>
             )}
             {isGenerating ? (
-              <StoryGeneratingIndicator
-                characterName={currentCharacter.name}
-                avatar={currentCharacter.avatar || undefined}
-              />
+              activeStreamingText ? (
+                <StoryStreamingPreview
+                  characterName={currentCharacter.name}
+                  avatar={currentCharacter.avatar || undefined}
+                  renderedText={activeStreamingText}
+                />
+              ) : (
+                <StoryGeneratingIndicator
+                  characterName={currentCharacter.name}
+                  avatar={currentCharacter.avatar || undefined}
+                />
+              )
             ) : null}
           </div>
         </div>
