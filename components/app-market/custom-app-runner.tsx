@@ -1007,6 +1007,7 @@ export function CustomAppRunner({
   // 流式 ai.generate 的增量回传：只发文本段，不结束该 request
   const postStreamDelta = useCallback((requestId: string, delta: string) => {
     if (!delta) return;
+    if (typeof console !== "undefined") console.log("[CustomAppRunner] postStreamDelta:", requestId, delta.slice(0, 40));
     iframeRef.current?.contentWindow?.postMessage({
       source: "ai-phone-custom-app-host",
       type: "ai.generate.delta",

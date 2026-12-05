@@ -1956,6 +1956,16 @@ export async function generateCustomAppText(
   // APP 显式要流式时，把本次临时 session 标记为开启线上流式，引擎才会走 SSE 增量分支；
   // 不开时保持原有整段请求行为，老 APP 完全不受影响。
   const generationSession: ChatSession = wantStream ? { ...session, streamOnline: true } : session;
+  if (typeof console !== "undefined") {
+    console.log("[CustomApp] ai.generate stream mode:", {
+      wantStream,
+      hasHook: typeof hooks?.onStreamDelta === "function",
+      recordStream: record.stream,
+      recordStreamRequestId: record.__streamRequestId,
+      sessionStreamOnline: generationSession.streamOnline,
+      sessionId: generationSession.id,
+    });
+  }
   const completion = await generateChatCompletion(generationSession, history, {
     appId: `custom_app:${app.id}`,
     appTags,
@@ -1967,7 +1977,10 @@ export async function generateCustomAppText(
     forceEnableTools: enableTools,
     signal: hooks?.signal,
   }, {
-    onStreamDelta: wantStream ? (delta: string) => { hooks?.onStreamDelta?.(delta); } : undefined,
+    onStreamDelta: wantStream ? (delta: string) => {
+      if (typeof console !== "undefined") console.log("[CustomApp] stream delta:", delta.slice(0, 40));
+      hooks?.onStreamDelta?.(delta);
+    } : undefined,
     onTextPart: (text, _senderInfo, options) => {
       const content = cleanUnboundedText(text);
       if (!content) return;
