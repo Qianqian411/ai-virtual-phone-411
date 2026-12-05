@@ -1755,9 +1755,10 @@ export function CustomAppRunner({
       if (isCustomAppGroupGenerateRecord(record)) {
         return generateCustomAppGroupText(app, { ...launchRecord, ...record });
       }
-      // APP 显式 stream:true 时走真流式：增量实时回传，APP 可随时中止（request.cancel）
-      if (record.stream === true) {
-        const streamRequestId = String(record.__streamRequestId ?? "");
+      // APP 显式要流式时走真流式：增量实时回传，APP 可随时中止（request.cancel）。
+      // 注意判定依据是 iframe 侧注入的 __streamRequestId（stream 字段在过桥时已被剥离）。
+      if (record.__streamRequestId) {
+        const streamRequestId = String(record.__streamRequestId);
         const controller = new AbortController();
         if (streamRequestId) streamingRequestsRef.current.set(streamRequestId, controller);
         try {

@@ -1909,7 +1909,9 @@ export async function generateCustomAppText(
   const characterId = cleanText(record.characterId, 160);
   if (!characterId) throw new Error("ai.generate 缺少 characterId。");
   const enableTools = record.tools === true || record.enableTools === true;
-  const wantStream = record.stream === true && typeof hooks?.onStreamDelta === "function";
+  // 过桥时 stream 字段会被 iframe 侧剥离成 __streamRequestId，两者任一存在即视为请求流式
+  const wantStream = (record.stream === true || Boolean(record.__streamRequestId))
+    && typeof hooks?.onStreamDelta === "function";
   if (enableTools && !hasPermission(app, "chat.tools")) {
     throw new Error("应用未声明权限：chat.tools");
   }
