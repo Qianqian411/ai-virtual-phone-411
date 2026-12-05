@@ -1894,7 +1894,14 @@ export async function requestCustomAppReply(app: InstalledCustomApp, record: Rec
   return { sessionId: session.id, messageIds: [], text: "", requested: true, handled: detail.handled };
 }
 
-export async function generateCustomAppText(app: InstalledCustomApp, record: Record<string, unknown>): Promise<{
+export async function generateCustomAppText(
+  app: InstalledCustomApp,
+  record: Record<string, unknown>,
+  hooks?: {
+    signal?: AbortSignal;
+    onStreamDelta?: (delta: string) => void;
+  },
+): Promise<{
   text: string;
   appendMessages: Record<string, unknown>[];
   messages: Record<string, unknown>[];
@@ -1902,6 +1909,7 @@ export async function generateCustomAppText(app: InstalledCustomApp, record: Rec
   const characterId = cleanText(record.characterId, 160);
   if (!characterId) throw new Error("ai.generate 缺少 characterId。");
   const enableTools = record.tools === true || record.enableTools === true;
+  const wantStream = record.stream === true && typeof hooks?.onStreamDelta === "function";
   if (enableTools && !hasPermission(app, "chat.tools")) {
     throw new Error("应用未声明权限：chat.tools");
   }
@@ -1943,7 +1951,10 @@ export async function generateCustomAppText(app: InstalledCustomApp, record: Rec
   const pushContextMessage = (patch: Partial<ChatMessage> & Pick<ChatMessage, "role">): void => {
     appendMessages.push(createCustomAppGeneratedContextMessage(session.id, appendMessages.length, patch));
   };
-  const completion = await generateChatCompletion(session, history, {
+  // APP 显式要流式时，把本次临时 session 标记为开启线上流式，引擎才会走 SSE 增量分支；
+  // 不开时保持原有整段请求行为，老 APP 完全不受影响。
+  const generationSession: ChatSession = wantStream ? { ...session, streamOnline: true } : session;
+  const completion = await generateChatCompletion(generationSession, history, {
     appId: `custom_app:${app.id}`,
     appTags,
     promptProfile: profile ?? undefined,
@@ -1952,7 +1963,9 @@ export async function generateCustomAppText(app: InstalledCustomApp, record: Rec
     activateAllWorldBooks,
     toolsAllowed,
     forceEnableTools: enableTools,
+    signal: hooks?.signal,
   }, {
+    onStreamDelta: wantStream ? (delta: string) => { hooks?.onStreamDelta?.(delta); } : undefined,
     onTextPart: (text, _senderInfo, options) => {
       const content = cleanUnboundedText(text);
       if (!content) return;

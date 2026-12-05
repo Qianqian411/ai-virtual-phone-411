@@ -162,6 +162,8 @@ html, body { min-height: 100%; }
   var pending = {};
   var eventHandlers = {};
   var toolHandlers = {};
+  // 流式 ai.generate 的增量回调表：requestId -> onDelta(text)
+  var streamDeltaHandlers = {};
   var seq = 0;
 
   // ── 首屏失败上报 ──
@@ -238,8 +240,8 @@ html, body { min-height: 100%; }
   }
   setTimeout(checkBlank, 4000);
 
-  function request(action, payload){
-    var requestId = frameId + '_' + (++seq);
+  function request(action, payload, requestId){
+    requestId = requestId || (frameId + '_' + (++seq));
     parent.postMessage({ source:'ai-phone-custom-app-frame', type:'request', frameId:frameId, appId:appId, requestId:requestId, action:action, payload:payload || {} }, '*');
     return new Promise(function(resolve, reject){
       pending[requestId] = { resolve: resolve, reject: reject };
@@ -309,6 +311,14 @@ html, body { min-height: 100%; }
       }
       return;
     }
+    // 流式 ai.generate 的增量：不结束请求，只把文本段交给对应的 onDelta
+    if (data.type === 'ai.generate.delta' && data.requestId) {
+      var deltaHandler = streamDeltaHandlers[data.requestId];
+      if (typeof deltaHandler === 'function') {
+        try { deltaHandler(String(data.delta || '')); } catch (err) { if (window.console && console.warn) console.warn(err); }
+      }
+      return;
+    }
     if (!data.requestId) return;
     var item = pending[data.requestId];
     if (!item) return;
@@ -359,7 +369,36 @@ html, body { min-height: 100%; }
       delete: function(collection, id){ return request('db.delete', { collection: collection, id: id }); }
     },
     ai: {
-      generate: function(payload){ return request('ai.generate', payload || {}); },
+      // payload.stream === true 时走真流式：增量经 ai.generate.delta 消息回传，
+      // 由 payload.onDelta(text) 逐段收到；最终结果仍由同一个 Promise resolve。
+      // payload.signal（AbortSignal）可中止本次生成，Promise 以 AbortError reject。
+      generate: function(payload){
+        var input = payload || {};
+        if (input.stream !== true) return request('ai.generate', input);
+        var cleaned = {};
+        for (var key in input) {
+          if (key === 'onDelta' || key === 'stream' || key === 'signal') continue;
+          cleaned[key] = input[key];
+        }
+        var streamRequestId = frameId + '_stream_' + (++seq);
+        cleaned.__streamRequestId = streamRequestId;
+        var signal = input.signal || null;
+        function onAbort(){
+          parent.postMessage({ source:'ai-phone-custom-app-frame', type:'request.cancel', frameId:frameId, appId:appId, requestId:streamRequestId }, '*');
+        }
+        if (signal) {
+          if (signal.aborted) return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        function cleanup(){
+          if (signal) signal.removeEventListener('abort', onAbort);
+          delete streamDeltaHandlers[streamRequestId];
+        }
+        streamDeltaHandlers[streamRequestId] = input.onDelta;
+        var streamPromise = request('ai.generate', cleaned, streamRequestId);
+        streamPromise.then(cleanup, cleanup);
+        return streamPromise;
+      },
       generateImage: function(payload){ return request('ai.generateImage', payload || {}); },
       chat: function(payload){ return request('ai.chat', payload || {}); },
       embed: function(payload){ return request('ai.embed', payload || {}); },
@@ -818,6 +857,8 @@ export function CustomAppRunner({
     reject: (error: Error) => void;
   }>>(new Map());
   const registeredToolHandlersRef = useRef<Set<string>>(new Set());
+  // 流式 ai.generate 的进行中请求：requestId -> AbortController，供 APP 侧「停止生成」中止
+  const streamingRequestsRef = useRef<Map<string, AbortController>>(new Map());
   const frameAudioChannelsRef = useRef<Map<string, FrameAudioChannel>>(new Map());
   const frameObjectUrlsRef = useRef<Set<string>>(new Set());
   const onlineRoomRef = useRef<OnlineRoomConnection | null>(null);
@@ -960,6 +1001,18 @@ export function CustomAppRunner({
       ok,
       result,
       error,
+    }, "*");
+  }, [frameId]);
+
+  // 流式 ai.generate 的增量回传：只发文本段，不结束该 request
+  const postStreamDelta = useCallback((requestId: string, delta: string) => {
+    if (!delta) return;
+    iframeRef.current?.contentWindow?.postMessage({
+      source: "ai-phone-custom-app-host",
+      type: "ai.generate.delta",
+      frameId,
+      requestId,
+      delta,
     }, "*");
   }, [frameId]);
 
@@ -1699,9 +1752,26 @@ export function CustomAppRunner({
     if (action === "ai.generate") {
       requirePermission("ai.generate");
       // 分流只看 APP 显式传参，避免 launchContext 里的 sessionId 误触发群聊模式
-      return isCustomAppGroupGenerateRecord(record)
-        ? generateCustomAppGroupText(app, { ...launchRecord, ...record })
-        : generateCustomAppText(app, { ...launchRecord, ...record });
+      if (isCustomAppGroupGenerateRecord(record)) {
+        return generateCustomAppGroupText(app, { ...launchRecord, ...record });
+      }
+      // APP 显式 stream:true 时走真流式：增量实时回传，APP 可随时中止（request.cancel）
+      if (record.stream === true) {
+        const streamRequestId = String(record.__streamRequestId ?? "");
+        const controller = new AbortController();
+        if (streamRequestId) streamingRequestsRef.current.set(streamRequestId, controller);
+        try {
+          return await generateCustomAppText(app, { ...launchRecord, ...record }, {
+            signal: controller.signal,
+            onStreamDelta: (delta: string) => {
+              if (streamRequestId) postStreamDelta(streamRequestId, delta);
+            },
+          });
+        } finally {
+          if (streamRequestId) streamingRequestsRef.current.delete(streamRequestId);
+        }
+      }
+      return generateCustomAppText(app, { ...launchRecord, ...record });
     }
     if (action === "ai.generateImage") {
       requirePermission("ai.generateImage");
@@ -1966,6 +2036,16 @@ export function CustomAppRunner({
         pendingToolInvocationsRef.current.delete(toolRequestId);
         if (record.ok) pending.resolve(record.result);
         else pending.reject(new Error(String(record.error ?? "AiPhone tool failed")));
+        return;
+      }
+      // APP 侧「停止生成」：中止对应的流式 ai.generate，不动其他请求
+      if (record.type === "request.cancel") {
+        const cancelId = String(record.requestId ?? "");
+        const controller = cancelId ? streamingRequestsRef.current.get(cancelId) : undefined;
+        if (controller) {
+          streamingRequestsRef.current.delete(cancelId);
+          controller.abort();
+        }
         return;
       }
       if (record.type !== "request") return;
