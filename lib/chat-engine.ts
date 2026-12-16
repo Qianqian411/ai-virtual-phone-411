@@ -714,11 +714,34 @@ function emptyResponseDetails(data: unknown): {
     return { finishReason, blockReason, safetyRatings, message };
 }
 
+/**
+ * 流式请求的空闲看门狗：只要还在持续收到数据就永不超时，只有「卡住不再有增量」才中断。
+ *
+ * 为什么不能对整次请求设总时长上限：长生成（剧情、小说、大段工具调用）本身就要十几分钟，
+ * 而流式请求一旦掐断，readSseStream 里已经收到的几百上千字会连同异常一起被丢弃，
+ * 用户等了八分钟却只得到一条「超时」报错——这正是本次要修的问题。
+ *
+ * 空闲判定：reader.read() 迟迟不 resolve 视为空闲。每次成功读到 chunk 就续期。
+ */
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+/**
+ * 非流式请求的总时长上限。
+ *
+ * 非流式拿不到增量，无法区分「模型还在写」和「连接卡死」，所以只能保留总时长上限，
+ * 但 500 秒对剧情/小说这类长生成来说太短：模型往往已经写了几千字，一到点就被掐断，
+ * 已生成的内容全部丢失，用户只看到「超时」。这里放宽到 20 分钟。
+ *
+ * 流式路径不走这个上限，改用 STREAM_IDLE_TIMEOUT_MS（空闲看门狗），见 readSseStream。
+ */
+const NON_STREAM_TOTAL_TIMEOUT_MS = 1_200_000;
+
 async function readSseStream(
     response: Response,
     providerKind: ChatCompletionStreamResult["providerKind"],
     callbacks?: ChatCompletionStreamCallbacks,
     stripTimestamps = true,
+    idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
 ): Promise<{ content: string; rawResponse: string }> {
     if (!response.body) throw new ChatEngineError("流式响应没有 body。");
     const reader = response.body.getReader();
@@ -756,8 +779,32 @@ async function readSseStream(
         }
     };
 
+    // 空闲看门狗：用一个「每次读到数据就重置」的可续期计时器包装 reader.read()。
+    // 计时器只对「迟迟读不到下一个 chunk」生效，与整次请求已经跑了多久无关。
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const armIdleTimer = () => new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+            const err = new Error("STREAM_IDLE_TIMEOUT") as Error & { code?: string };
+            err.code = "STREAM_IDLE_TIMEOUT";
+            reject(err);
+        }, idleTimeoutMs);
+    });
+    const disarmIdleTimer = () => {
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    };
+
     while (true) {
-        const { done, value } = await reader.read();
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        try {
+            readResult = await Promise.race([reader.read(), armIdleTimer()]);
+        } catch (err) {
+            disarmIdleTimer();
+            // 空闲超时：中止底层读取，让已收到的内容有机会被保留（见调用方 catch 分支）
+            try { await reader.cancel(); } catch { /* ignore */ }
+            throw err;
+        }
+        disarmIdleTimer();
+        const { done, value } = readResult;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const parsed = parseSseEvents(buffer);
@@ -766,6 +813,7 @@ async function readSseStream(
             await handleEvent(eventText);
         }
     }
+    disarmIdleTimer();
     buffer += decoder.decode();
     if (buffer.trim()) {
         await handleEvent(buffer);
@@ -814,9 +862,16 @@ export async function sendLLMStreamRequest(
     const requestMessages = toLlmRequestMessages(afterPlugins.messages);
     const request = buildProviderRequest(config, effectivePreset, requestMessages, { stream: true });
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion" });
+    // 流式不再设总时长上限：长生成本来就可能跑十几分钟，掐断只会丢掉已经生成的内容。
+    // 改为空闲看门狗（在 readSseStream 内部），只在「迟迟收不到新数据」时中断。
+    // 这里仍保留 AbortController，用于调用方主动中止（用户点停止）。
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+
+    // 在 try 之外累积「已收到的内容」，这样 catch 分支在空闲超时时也能拿到它们，
+    // 不至于让模型已经写好的几百上千字随异常一起消失。
+    let streamedSoFar = "";
+    let streamedReasoningSoFar = "";
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
@@ -832,10 +887,18 @@ export async function sendLLMStreamRequest(
             ...(pluginCallbacks ?? callbacks),
             onReasoningDelta: async (text: string) => {
                 streamedReasoning += text;
+                streamedReasoningSoFar = streamedReasoning;
                 await (pluginCallbacks ?? callbacks)?.onReasoningDelta?.(text);
             },
         };
-        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip);
+        const streamTrackingCallbacks: ChatCompletionStreamCallbacks = {
+            ...streamLogCallbacks,
+            onDelta: async (text: string) => {
+                streamedSoFar += text;
+                await streamLogCallbacks.onDelta?.(text);
+            },
+        };
+        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamTrackingCallbacks, !options?.skipTimestampStrip);
         if (!streamedContent.trim()) {
             throw new ChatEngineError("流式响应没有解析到文本增量。");
         }
@@ -873,13 +936,49 @@ export async function sendLLMStreamRequest(
     } catch (error: unknown) {
         if (error instanceof DOMException && (error as DOMException).name === "AbortError") {
             if (options?.signal?.aborted) throw error;
-            throw new ChatEngineError("AI 流式回复超时（500秒），请重试。");
+            // 用户没点停止却被底层 abort：只剩「响应头都迟迟不来」这一种可能（连接阶段卡死）。
+            // 此时还没收到任何正文，只能报错。
+            throw new ChatEngineError("AI 迟迟没有响应，请检查网络或 API 后重试。");
+        }
+        // 空闲超时：模型已经生成了不少内容，只是中途不再有新数据。
+        // 把已收到的部分作为「未完成」正文交还调用方，而不是连同异常一起丢弃。
+        if ((error as { code?: string })?.code === "STREAM_IDLE_TIMEOUT") {
+            const kept = streamedSoFar.trim();
+            if (kept) {
+                const macroEngine = new MacroEngine(meta?.characterName ?? "", meta?.userName ?? "用户");
+                const activeTags = getActiveAppTags(options?.appId ?? "chat", {
+                    appTags: options?.appTags,
+                    followUpCount: options?.followUpCount,
+                });
+                let rawOutput = options?.skipTimestampStrip
+                    ? kept
+                    : stripHallucinatedTimestamps(kept);
+                if (options?.includeReasoning && streamedReasoningSoFar.trim()) {
+                    rawOutput = `<think>\n${streamedReasoningSoFar}\n</think>\n\n${rawOutput}`;
+                }
+                if (!options?.skipOutputRegex) {
+                    rawOutput = applyOutputRegex(rawOutput, regexes, { macroEngine, activeTags });
+                }
+                // 留一条日志，方便事后确认是「空闲中断」而不是模型写完了
+                pushApiLog({
+                    characterName: meta?.characterName,
+                    ...apiLogChannelFor(options),
+                    model: config.defaultModel,
+                    messages: request.messagesForLog.map(m => ({
+                        ...m,
+                        content: typeof m.content === "string" ? m.content : "[vision: 含图片的多模态消息]",
+                    })),
+                    rawResponse: `${rawOutput}\n\n[系统：流式响应中途停止，以上为已收到的部分内容]`,
+                    reasoning: streamedReasoningSoFar.trim() || undefined,
+                });
+                return { content: rawOutput, rawResponse: "", providerKind: request.providerKind };
+            }
+            throw new ChatEngineError("AI 回复中途停止（长时间没有新内容），且尚未生成任何正文，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Stream Network Error connecting to AI Provider: ${detail}`);
     } finally {
-        clearTimeout(llmTimeout);
         detachExternalAbort();
     }
 }
@@ -979,7 +1078,10 @@ export async function sendLLMRequest(
     console.log("[ChatEngine] Request:", requestDebugInfo);
 
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    // 非流式拿不到增量，无法判断「还在写」还是「卡死」，只能保留总时长上限。
+    // 从 500 秒放宽到 20 分钟：长生成（剧情、小说、大段工具调用）本来就可能超过 8 分钟。
+    // 需要更短/更长时改这里，或让调用方通过 options.signal 自行中止。
+    const llmTimeout = setTimeout(() => llmAbort.abort(), NON_STREAM_TOTAL_TIMEOUT_MS);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
@@ -1049,7 +1151,8 @@ export async function sendLLMRequest(
         return applyOutputRegex(rawOutput, regexes, { macroEngine, activeTags });
     } catch (error: unknown) {
         if (error instanceof DOMException && (error as DOMException).name === "AbortError") {
-            throw new ChatEngineError("AI 回复超时（500秒），请重试。");
+            if (options?.signal?.aborted) throw error;
+            throw new ChatEngineError(`AI 回复超时（${Math.round(NON_STREAM_TOTAL_TIMEOUT_MS / 60_000)} 分钟），请重试。`);
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
