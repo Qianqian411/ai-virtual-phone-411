@@ -145,7 +145,7 @@ async function sendStoryStreamWithPreview(
   regexes: RegexConfig[],
   meta?: { characterName?: string; userName?: string },
   options?: Parameters<typeof sendLLMRequest>[5],
-  onSnapshot?: (snapshot: string) => void,
+  onSnapshot?: (snapshot: string, phase: "thinking" | "writing") => void,
 ): Promise<string> {
   let received = false;
   let reasoning = "";
@@ -157,7 +157,10 @@ async function sendStoryStreamWithPreview(
       ? `<think>\n${reasoning}${content ? "\n</think>\n\n" : ""}${content}`
       : content;
     if (snapshot) {
-      try { onSnapshot?.(snapshot); } catch { /* 预览回调异常不影响生成 */ }
+      // phase 让调用方区分「还在思考」和「已经在写正文」：
+      // 思考阶段的输出又碎又长（常见上万字），此时跑正则解析会把主线程占死，
+      // 进而让流式连接被浏览器判定异常而中断。调用方应据此跳过解析。
+      try { onSnapshot?.(snapshot, content ? "writing" : "thinking"); } catch { /* 预览回调异常不影响生成 */ }
     }
   };
   try {
@@ -197,7 +200,7 @@ export async function generateStoryCompletion(
     sessionContextExcludedTags?: string;
     signal?: AbortSignal;
     /** 边生成边显示：传入回调即按流式增量实时渲染（走同一套解析/正则管线，最终落库内容不变） */
-    onDelta?: (snapshot: { rawText: string; renderedText: string }) => void;
+    onDelta?: (snapshot: { rawText: string; renderedText: string; phase: "thinking" | "writing" }) => void;
   },
 ): Promise<StoryGenerationResult> {
   const character = loadCharacters().find((item) => item.id === characterId);
@@ -225,14 +228,60 @@ export async function generateStoryCompletion(
     // 边生成边显示：同样优先流式（避开 iOS 约 60 秒空闲断开），区别只是把增量交给调用方实时渲染。
     // 什么都没收到就失败（接口不支持 SSE 等）时退回收齐后整段显示的路径；
     // 已收到内容后再断开，或调用方主动中止，按原样抛出（避免同一次长生成计费两次）。
+    //
+    // 性能约束（重要）：parseOutput 会跑正则，而 snapshot 是累积全文。模型思考阶段的
+    // 增量极碎（一次几个字）但总量极大（常见上万字），若每个 delta 都全量解析，
+    // 主线程会被占死，流式连接随之被浏览器判定异常并中断——表现为「客户端取消」。
+    // 因此：思考阶段完全不解析（折叠块里显示纯文本即可）；正文阶段按固定间隔节流。
+    const RENDER_INTERVAL_MS = 200;
+    let lastRenderAt = 0;
+    let pendingRender: ReturnType<typeof setTimeout> | null = null;
+    let lastRaw = "";
+    let lastRendered = "";
+    const renderNow = () => {
+      const now = Date.now();
+      if (now - lastRenderAt < RENDER_INTERVAL_MS) return;
+      lastRenderAt = now;
+      pendingRender = null;
+      try {
+        lastRendered = parseOutput(lastRaw).renderedText;
+      } catch { /* 解析失败就沿用上一版渲染结果 */ }
+      try {
+        options.onDelta?.({ rawText: lastRaw, renderedText: lastRendered, phase: "writing" });
+      } catch { /* 预览回调异常不影响生成主流程 */ }
+    };
     rawOutput = await sendStoryStreamWithPreview(apiConfig, preset, llmMessages, regexes, {
       characterName: character.name,
     }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options.signal },
-      (snapshot) => {
-        try {
-          options.onDelta?.({ rawText: snapshot, renderedText: parseOutput(snapshot).renderedText });
-        } catch { /* 预览解析失败不影响生成主流程，最终结果会再完整解析一次 */ }
+      (snapshot, phase) => {
+        lastRaw = snapshot;
+        if (phase === "thinking") {
+          // 思考阶段：跳过 parseOutput（正则全量解析），但保留 <think> 包裹，
+          // 这样界面仍能识别成折叠块并正常折叠/展开，只是不做标签级清洗。
+          try {
+            options.onDelta?.({ rawText: snapshot, renderedText: snapshot, phase: "thinking" });
+          } catch { /* ignore */ }
+          return;
+        }
+        // 正文阶段：节流解析，避免高频 delta 把主线程打满。
+        if (pendingRender) return;
+        pendingRender = setTimeout(() => renderNow(), RENDER_INTERVAL_MS);
       });
+    if (pendingRender) {
+      clearTimeout(pendingRender);
+      pendingRender = null;
+    }
+    // 收尾：直接解析最终快照并推给界面，不走节流。
+    // 最后一个 delta 很可能因为「刚渲染过」被节流挡掉，若不在这里补一次，
+    // 界面会停在倒数第二版，直到落库才突然跳到最终结果。
+    if (lastRaw) {
+      try {
+        lastRendered = parseOutput(lastRaw).renderedText;
+      } catch { /* 解析失败就沿用上一版渲染结果 */ }
+      try {
+        options.onDelta?.({ rawText: lastRaw, renderedText: lastRendered, phase: "writing" });
+      } catch { /* 预览回调异常不影响生成主流程 */ }
+    }
   } else {
     // 剧情一次生成很长：优先流式，避免 iOS Safari 约 60 秒无数据就断开（见 sendLLMRequestPreferStream）
     rawOutput = await sendLLMRequestPreferStream(apiConfig, preset, llmMessages, regexes, {
