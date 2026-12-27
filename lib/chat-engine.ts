@@ -947,39 +947,53 @@ export async function sendLLMStreamRequest(
             // 此时还没收到任何正文，只能报错。
             throw new ChatEngineError("AI 迟迟没有响应，请检查网络或 API 后重试。");
         }
-        // 空闲超时：模型已经生成了不少内容，只是中途不再有新数据。
-        // 把已收到的部分作为「未完成」正文交还调用方，而不是连同异常一起丢弃。
-        if ((error as { code?: string })?.code === "STREAM_IDLE_TIMEOUT") {
-            const kept = streamedSoFar.trim();
-            if (kept) {
-                const macroEngine = new MacroEngine(meta?.characterName ?? "", meta?.userName ?? "用户");
-                const activeTags = getActiveAppTags(options?.appId ?? "chat", {
-                    appTags: options?.appTags,
-                    followUpCount: options?.followUpCount,
-                });
-                let rawOutput = options?.skipTimestampStrip
-                    ? kept
-                    : stripHallucinatedTimestamps(kept);
-                if (options?.includeReasoning && streamedReasoningSoFar.trim()) {
-                    rawOutput = `<think>\n${streamedReasoningSoFar}\n</think>\n\n${rawOutput}`;
-                }
-                if (!options?.skipOutputRegex) {
-                    rawOutput = applyOutputRegex(rawOutput, regexes, { macroEngine, activeTags });
-                }
-                // 留一条日志，方便事后确认是「空闲中断」而不是模型写完了
-                pushApiLog({
-                    characterName: meta?.characterName,
-                    ...apiLogChannelFor(options),
-                    model: config.defaultModel,
-                    messages: request.messagesForLog.map(m => ({
-                        ...m,
-                        content: typeof m.content === "string" ? m.content : "[vision: 含图片的多模态消息]",
-                    })),
-                    rawResponse: `${rawOutput}\n\n[系统：流式响应中途停止，以上为已收到的部分内容]`,
-                    reasoning: streamedReasoningSoFar.trim() || undefined,
-                });
-                return { content: rawOutput, rawResponse: "", providerKind: request.providerKind };
+
+        // ── 保留已生成内容 ──
+        // 无论因为什么中断（空闲超时、中转站断流、Safari 的 Load failed、网络抖动……），
+        // 只要模型已经写出东西，就把已收到的部分作为「未完成」正文交还调用方，
+        // 而不是连同异常一起丢弃。用户等了几分钟，不该只得到一条报错。
+        const isIdleTimeout = (error as { code?: string })?.code === "STREAM_IDLE_TIMEOUT";
+        const kept = streamedSoFar.trim();
+        const keptReasoning = streamedReasoningSoFar.trim();
+        const hasAnyContent = Boolean(kept || keptReasoning);
+
+        if (hasAnyContent) {
+            const macroEngine = new MacroEngine(meta?.characterName ?? "", meta?.userName ?? "用户");
+            const activeTags = getActiveAppTags(options?.appId ?? "chat", {
+                appTags: options?.appTags,
+                followUpCount: options?.followUpCount,
+            });
+            // 正文可能为空但思维链有内容（模型还在 thinking 就被打断）：
+            // 这种情况下把思维链当作正文交还，至少让用户看到已经想到哪一步。
+            const bodySource = kept || keptReasoning;
+            let rawOutput = options?.skipTimestampStrip
+                ? bodySource
+                : stripHallucinatedTimestamps(bodySource);
+            // 只有「正文和思维链都有」时才把思维链包成 <think> 块放在前面；
+            // 正文为空时 bodySource 已经是思维链本身，再包一层就重复了。
+            if (options?.includeReasoning && kept && keptReasoning) {
+                rawOutput = `<think>\n${keptReasoning}\n</think>\n\n${rawOutput}`;
             }
+            if (!options?.skipOutputRegex) {
+                rawOutput = applyOutputRegex(rawOutput, regexes, { macroEngine, activeTags });
+            }
+            // 留一条日志，方便事后确认是「中途被打断」而不是模型写完了
+            pushApiLog({
+                characterName: meta?.characterName,
+                ...apiLogChannelFor(options),
+                model: config.defaultModel,
+                messages: request.messagesForLog.map(m => ({
+                    ...m,
+                    content: typeof m.content === "string" ? m.content : "[vision: 含图片的多模态消息]",
+                })),
+                rawResponse: `${rawOutput}\n\n[系统：流式响应中途停止，已保留收到的部分内容。原因：${isIdleTimeout ? "长时间没有新数据" : (error instanceof Error ? error.message : String(error))}]`,
+                reasoning: keptReasoning || undefined,
+            });
+            return { content: rawOutput, rawResponse: "", providerKind: request.providerKind };
+        }
+
+        // ── 一个字都没收到：只能报错 ──
+        if (isIdleTimeout) {
             throw new ChatEngineError("AI 回复中途停止（长时间没有新内容），且尚未生成任何正文，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
